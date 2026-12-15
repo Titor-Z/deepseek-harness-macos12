@@ -1,0 +1,221 @@
+diff --git a/apps/desktop-publisher/src/desktop-auto-update-environment.mjs b/apps/desktop-publisher/src/desktop-auto-update-environment.mjs
+index e42cf4c754..60461b7378 100644
+--- a/apps/desktop-publisher/src/desktop-auto-update-environment.mjs
++++ b/apps/desktop-publisher/src/desktop-auto-update-environment.mjs
+@@ -152,18 +152,54 @@ function httpsOrigin(value, name) {
+   return parsed.origin
+ }
+ 
++/**
++ * Validate the explicit feed URL that replaces the deployment-derived origin. Unlike a deployment
++ * origin, a download URL carries its path (a GitHub Release asset path, for example), so only the
++ * scheme and credentials are checked.
++ * @param {string} value - Candidate feed URL.
++ * @param {string} name - Environment variable used in diagnostics.
++ * @returns {string} The validated URL.
++ */
++function httpsDownloadUrl(value, name) {
++  let parsed
++  try {
++    parsed = new URL(value)
++  }
++  catch {
++    throw new Error(`desktop auto-update: ${name} must be an absolute HTTPS URL`)
++  }
++  if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '') {
++    throw new Error(`desktop auto-update: ${name} must be an HTTPS URL without credentials`)
++  }
++  return parsed.href
++}
++
+ /**
+  * Resolve the public updater URL and object prefixes for one release target.
+  * @param {NodeJS.ProcessEnv} env - Packaging or upload environment.
+  * @param {NodeJS.Platform} platform - Target Node.js platform.
+  * @param {string} arch - Target Node.js architecture.
+- * @returns {{ environment: 'test' | 'production', channel: 'nightly' | 'stable' | 'develop', target: 'mac-arm64' | 'mac-x64' | 'win-x64' | 'linux-x64', origin: string, publicUrl: string, keyPrefix: string, binaryKeyPrefix: string }} Resolved updater configuration.
++ * @returns {{ environment: 'test' | 'production', channel: 'nightly' | 'stable' | 'develop', target: 'mac-arm64' | 'mac-x64' | 'win-x64' | 'linux-x64', origin: string, publicUrl: string, keyPrefix: string, binaryKeyPrefix: string }} Resolved updater configuration. When `DSH_DESKTOP_UPDATE_PUBLIC_URL` is set it replaces the deployment entirely: `publicUrl` uses that URL and the deployment, origin, and release ID validation is skipped.
+  * @throws {Error} When the test deployment lacks a valid HTTPS origin or a 32-character lowercase hexadecimal release ID.
+  */
+ export function resolveDesktopAutoUpdateConfig(env, platform, arch) {
+   const channel = resolveDesktopUpdateChannel(env)
+-  const environment = resolveDesktopAutoUpdateEnvironment(env)
+   const target = resolveDesktopAutoUpdateTarget(platform, arch)
++  // An explicit feed URL replaces the whole deployment: channel and target still validate, but no
++  // origin, release ID, or bucket is required, so a build can publish updates to a destination the
++  // deployment configuration cannot express (such as a GitHub Release download URL).
++  if (env.DSH_DESKTOP_UPDATE_PUBLIC_URL !== undefined) {
++    return {
++      environment: 'test',
++      channel,
++      target,
++      origin: '',
++      keyPrefix: '',
++      binaryKeyPrefix: '',
++      publicUrl: httpsDownloadUrl(env.DSH_DESKTOP_UPDATE_PUBLIC_URL, 'DSH_DESKTOP_UPDATE_PUBLIC_URL'),
++    }
++  }
++  const environment = resolveDesktopAutoUpdateEnvironment(env)
+   const deployment = UPDATE_ENVIRONMENTS[environment]
+   let origin = deployment.fixedOrigin
+   if (origin === undefined) {
+diff --git a/apps/desktop-publisher/tests/desktop-auto-update-environment.spec.ts b/apps/desktop-publisher/tests/desktop-auto-update-environment.spec.ts
+index 2054ca3c86..0646e6982a 100644
+--- a/apps/desktop-publisher/tests/desktop-auto-update-environment.spec.ts
++++ b/apps/desktop-publisher/tests/desktop-auto-update-environment.spec.ts
+@@ -106,6 +106,30 @@ describe('desktop auto-update environment', () => {
+     }, 'darwin', 'arm64')).toThrow(/HTTPS origin/u)
+   })
+ 
++  it('replaces the deployment when DSH_DESKTOP_UPDATE_PUBLIC_URL is set', () => {
++    // The explicit feed URL needs no deployment origin or release ID.
++    expect(resolveDesktopAutoUpdateConfig({
++      DSH_DESKTOP_UPDATE_PUBLIC_URL: 'https://github.com/acme/dsh/releases/download/macos12-update/',
++    }, 'darwin', 'x64')).toMatchObject({
++      channel: 'stable',
++      target: 'mac-x64',
++      publicUrl: 'https://github.com/acme/dsh/releases/download/macos12-update/',
++    })
++    expect(resolveDesktopAutoUpdateConfig({
++      DSH_DESKTOP_UPDATE_PUBLIC_URL: 'https://v6.gh-proxy.org/https://github.com/acme/dsh/releases/download/macos12-update/',
++    }, 'darwin', 'x64').publicUrl).toBe('https://v6.gh-proxy.org/https://github.com/acme/dsh/releases/download/macos12-update/')
++    expect(() => resolveDesktopAutoUpdateConfig({
++      DSH_DESKTOP_UPDATE_PUBLIC_URL: 'http://github.com/acme/dsh/releases/download',
++    }, 'darwin', 'x64')).toThrow(/HTTPS URL/u)
++    expect(() => resolveDesktopAutoUpdateConfig({
++      DSH_DESKTOP_UPDATE_PUBLIC_URL: 'https://user:pass@github.com/acme/dsh/releases/download/',
++    }, 'darwin', 'x64')).toThrow(/without credentials/u)
++    expect(() => resolveDesktopAutoUpdateConfig({
++      DSH_DESKTOP_UPDATE_PUBLIC_URL: 'https://github.com/acme/dsh/releases/download/macos12-update/',
++      DSH_DESKTOP_UPDATE_CHANNEL: 'latest',
++    }, 'darwin', 'x64')).toThrow(/channel/u)
++  })
++
+   it('rejects unknown deployments and targets', () => {
+     expect(() => resolveDesktopAutoUpdateEnvironment({
+       DSH_DESKTOP_AUTO_UPDATE_ENV: 'staging',
+diff --git a/apps/desktop/package.json b/apps/desktop/package.json
+index 0b12b9b808..93aaa64da7 100644
+--- a/apps/desktop/package.json
++++ b/apps/desktop/package.json
+@@ -77,7 +77,7 @@
+     "@types/semver": "^7.8.0",
+     "app-builder-lib": "26.17.0",
+     "cos-nodejs-sdk-v5": "3.0.0",
+-    "electron": "^44.11.5",
++    "electron": "43.0.0",
+     "electron-builder": "^26.17.0",
+     "extract-zip": "^2.0.1",
+     "js-yaml": "^4.3.2",
+diff --git a/apps/desktop/scripts/build-cua-animator.ts b/apps/desktop/scripts/build-cua-animator.ts
+index ead5239865..a858071b55 100644
+--- a/apps/desktop/scripts/build-cua-animator.ts
++++ b/apps/desktop/scripts/build-cua-animator.ts
+@@ -1,5 +1,5 @@
+ /** Build the Computer Use animator from its installed sources before signing the Desktop runtime. */
+-import { execFileSync } from 'node:child_process'
++import { execFileSync, spawnSync } from 'node:child_process'
+ import { createHash } from 'node:crypto'
+ import { existsSync, readFileSync } from 'node:fs'
+ import { join } from 'node:path'
+@@ -13,7 +13,14 @@ export function buildCuaAnimator(root: string, target: { platform: string; arch:
+   const plugin = join(root, 'node_modules/@deepseek-ai/dsh-cua-animations')
+   if (!existsSync(join(plugin, 'package.json'))) return
+   const native = join(plugin, 'native')
+-  execFileSync(process.execPath, [join(native, 'build.mjs'), '--arch', target.arch],
++  const script = join(native, 'build.mjs')
++  const check = spawnSync(process.execPath, [script, '--check-toolchain'], { cwd: plugin, encoding: 'utf8' })
++  if (check.status === 2) {
++    console.warn(`desktop runtime: skipping the CUA animator: ${check.stderr.trim()}`)
++    return
++  }
++  if (check.status !== 0) throw new Error(`desktop runtime: CUA animator toolchain check failed (${String(check.status)}): ${check.stderr.trim()}`)
++  execFileSync(process.execPath, [script, '--arch', target.arch],
+     { cwd: plugin, env: nativeBuildEnvironment(target.arch), stdio: 'inherit' })
+   const platform = `${target.platform}-${target.arch}`
+   const prefix = join(native, 'bin', platform, 'dsh-cua-animator')
+diff --git a/apps/desktop/scripts/electron-builder-config.mjs b/apps/desktop/scripts/electron-builder-config.mjs
+index 8061e5493e..c16f04158b 100644
+--- a/apps/desktop/scripts/electron-builder-config.mjs
++++ b/apps/desktop/scripts/electron-builder-config.mjs
+@@ -108,7 +108,12 @@ export function createElectronBuilderConfig(
+   if (windowsSigner !== undefined) {
+     installWindowsNsisBootstrapSigner({ sign: windowsSigner })
+   }
+-  const update = unsigned ? undefined : resolveDesktopAutoUpdateConfig(env, resolvedPlatform, resolvedArch)
++  // Signed builds always embed the updater feed. An unsigned build embeds it only when an explicit
++  // feed URL replaces the deployment-derived one, so unsigned builds without that override keep
++  // their upstream shape: no feed file and no update ZIP.
++  const update = unsigned && env.DSH_DESKTOP_UPDATE_PUBLIC_URL === undefined
++    ? undefined
++    : resolveDesktopAutoUpdateConfig(env, resolvedPlatform, resolvedArch)
+   if (preparedRuntime !== undefined) buildPaths.dsh = preparedRuntime
+   // electron-builder merges extraMetadata into the packaged manifest, so a build version here reaches
+   // the artifact names, the update feed, and the installed app.getVersion() the updater compares against.
+@@ -192,7 +197,8 @@ export function createElectronBuilderConfig(
+       // Prepared runtime files retain their signatures; PAK resources are sealed by their enclosing bundle.
+       signIgnore: ['/Contents/Resources/app\\.asar\\.unpacked/dsh(?:/|$)', '/Contents/Resources/runtime/primary-runtime(?:/|$)', '\\.pak$'],
+       notarize: !unsigned && !skipNotarization,
+-      target: unsigned ? ['dmg'] : ['dmg', 'zip'],
++      // The update target ships the ZIP the App downloads to self-update; a feed-less build keeps dmg only.
++      target: update === undefined ? ['dmg'] : ['dmg', 'zip'],
+     },
+     dmg: {
+       format: 'ULMO',
+diff --git a/packages/computer-use/cua-animations/native/build.mjs b/packages/computer-use/cua-animations/native/build.mjs
+index fe6b6c866a..389f1d217a 100644
+--- a/packages/computer-use/cua-animations/native/build.mjs
++++ b/packages/computer-use/cua-animations/native/build.mjs
+@@ -38,10 +38,15 @@ function run(command, commandArgs, probe = false) {
+ if (values['check-toolchain']) {
+   // `dotnet --version` fails without an SDK. `xcode-select` reports a missing developer directory without the
+   // installation dialog that `xcrun` opens on such a machine.
++  const swift6 = () => {
++    const result = spawnSync('/usr/bin/xcrun', ['swift', '--version'], { encoding: 'utf8' })
++    const match = /Swift version (\d+)\./u.exec(`${result.stdout ?? ''}${result.stderr ?? ''}`)
++    return result.status === 0 && match !== null && Number(match[1]) >= 6
++  }
+   const installed = process.platform === 'win32'
+     ? run('dotnet', ['--version'], true)
+-    : run('/usr/bin/xcode-select', ['--print-path'], true) && run('/usr/bin/xcrun', ['--find', 'swift'], true)
+-  if (!installed) console.error('cua-animations: ' + (process.platform === 'win32' ? 'the .NET SDK' : 'the Swift toolchain') + ' is not installed')
++    : run('/usr/bin/xcode-select', ['--print-path'], true) && swift6()
++  if (!installed) console.error('cua-animations: ' + (process.platform === 'win32' ? 'the .NET SDK' : 'the Swift 6 toolchain') + ' is not installed')
+   process.exit(installed ? 0 : 2)
+ }
+ 
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index cfa2570fe5..4365c8d2d8 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -945,8 +945,8 @@ importers:
+         specifier: 3.0.0
+         version: 3.0.0
+       electron:
+-        specifier: ^44.11.5
+-        version: 44.11.5(supports-color@9.4.0)
++        specifier: 43.0.0
++        version: 43.0.0(supports-color@9.4.0)
+       electron-builder:
+         specifier: ^26.17.0
+         version: 26.17.0(electron-builder-squirrel-windows@26.17.0)(supports-color@9.4.0)
+@@ -30193,8 +30193,8 @@ packages:
+     resolution: {integrity: sha512-bO3y10YikuUwUuDUQRM4KfwNkKhnpVO7IPdbsrejwN9/AABJzzTQ4GeHwyzNSrVO+tEH3/Np255a3sVZpZDjvg==}
+     engines: {node: '>=8.0.0'}
+ 
+-  electron@44.11.5:
+-    resolution: {integrity: sha512-FgtBBAgWRyT/k2LbXDvlnHQRtc35sfp4UaWjYvktsh2HWWYSnfA/DnYGEOxQUZXpcp4EELj37x5zSSrh585nwg==}
++  electron@43.0.0:
++    resolution: {integrity: sha512-PV60GsWU6qufhuOhw3n+Yix3WPDcqDtBqE8orbEQGQGHEkgp9o/JCPgb7L4vIL0r1HnfPdqSRtboOTqbDkcFDQ==}
+     engines: {node: '>= 22.12.0'}
+     hasBin: true
+ 
+@@ -38351,7 +38351,7 @@ snapshots:
+     transitivePeerDependencies:
+       - supports-color
+ 
+-  electron@44.11.5(supports-color@9.4.0):
++  electron@43.0.0(supports-color@9.4.0):
+     dependencies:
+       '@electron-internal/extract-zip': 1.0.5
+       '@electron/get': 5.1.0(supports-color@9.4.0)
