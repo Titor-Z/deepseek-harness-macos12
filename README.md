@@ -10,7 +10,7 @@
 
 ## 构建原理
 
-上游代码不存放于本仓库（保持与上游同步的纯净关系）。构建时工作流从 GitHub 检出上游指定 tag，应用 `extra/macos-12-support.patch`，在 `macos-14` runner 上经 Rosetta 交叉编译 x64 目标：
+上游代码不存放于本仓库（保持与上游同步的纯净关系）。构建时工作流从 GitHub 检出上游指定 tag，应用 `extra/macos-12-support.patch`，在 `macos-15` runner 上经 Rosetta 交叉编译 x64 目标：
 
 - Electron 44 → **43.0.0**（macOS 12 下限）
 - CUA animator 在 Swift 6 缺失时**优雅跳过**（功能降级，不阻塞打包）

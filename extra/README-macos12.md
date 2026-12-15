@@ -36,7 +36,7 @@
 `.github/workflows/macos12-release.yml`：
 
 - **触发**：每 6 小时 cron 轮询上游最新 `dsh-v*` tag；也可手动 dispatch 指定 tag
-- **runner**：`macos-14`（arm64，GitHub-hosted，public 仓库免费），Rosetta 交叉编译 x64 目标
+- **runner**：`macos-15`（arm64，GitHub-hosted，public 仓库免费），Rosetta 交叉编译 x64 目标
 - **流程**：检出上游 tag → `git apply extra/macos-12-support.patch` → pnpm 安装 → `package:desktop:mac:x64:unsigned`（ad-hoc 签名，产出 DMG + ZIP）→ 发布 Release + 更新渠道 → 更新 `macos12-state` 分支状态
 
 ## 补丁维护
